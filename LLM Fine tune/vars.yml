@@ -1,0 +1,13 @@
+# ──────────────────────────────────────────────
+# vars_hinden_llm.yml  –  fill these in before running
+# ──────────────────────────────────────────────
+
+# Git repository URL
+git_repo_url: https://github.com/YOUR_ORG/hinden-llm.git
+
+# HuggingFace token
+hf_token: hf_YOUR_TOKEN_HERE
+
+# Remote paths
+remote_home: /home/ubuntu
+project_dir: "{{ remote_home }}/hinden-llm"

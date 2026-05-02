@@ -1,0 +1,172 @@
+---
+# =============================================================
+#  setup_llm.yml  –  Bootstrap an LLM on any GPU server
+#
+#  Usage:
+#    ansible-playbook -i inventory.ini setup_llm.yml
+#    ansible-playbook -i inventory.ini setup_llm.yml --tags "install_packages"
+# =============================================================
+
+- name: Setup LLM on GPU Server
+  hosts: gpu_servers
+  become: true               # sudo for systemd / package install steps
+  gather_facts: true
+
+  vars_files:
+    - vars.yml
+
+  # ── Pre-flight checks ──────────────────────────────────────
+  pre_tasks:
+    - name: Verify target host has a GPU
+      ansible.builtin.command: nvidia-smi
+      register: nvidia_check
+      changed_when: false
+      failed_when: nvidia_check.rc != 0
+      tags: [preflight]
+
+    - name: Show GPU info
+      ansible.builtin.debug:
+        msg: "{{ nvidia_check.stdout_lines[0] }}"
+      tags: [preflight]
+
+    - name: Ensure git is installed
+      ansible.builtin.package:
+        name: git
+        state: present
+      tags: [preflight, install_packages]
+
+    - name: Ensure curl is installed
+      ansible.builtin.package:
+        name: curl
+        state: present
+      tags: [preflight, install_packages]
+
+  # ── Main tasks ─────────────────────────────────────────────
+  tasks:
+
+    # ── 1. Install uv ───────────────────────────────────────
+    - name: Check if uv is already installed
+      ansible.builtin.stat:
+        path: "{{ uv_bin }}"
+      register: uv_stat
+      tags: [uv]
+
+    - name: Download and install uv
+      ansible.builtin.shell: |
+        curl -LsSf {{ uv_install_script }} | sh
+      args:
+        executable: /bin/bash
+      environment:
+        HOME: /root
+      when: not uv_stat.stat.exists
+      tags: [uv]
+
+    - name: Verify uv installation
+      ansible.builtin.command: "{{ uv_bin }} --version"
+      register: uv_version
+      changed_when: false
+      tags: [uv]
+
+    - name: Show uv version
+      ansible.builtin.debug:
+        msg: "uv installed: {{ uv_version.stdout }}"
+      tags: [uv]
+
+    # ── 2 & 3. Clone repo and checkout production branch ────
+    - name: Clone repository and checkout production branch
+      ansible.builtin.git:
+        repo: "{{ git_repo_url }}"
+        dest: "{{ repo_dest }}"
+        version: "{{ git_branch }}"
+        force: true          # overwrite local changes on re-runs
+        update: true
+      tags: [git]
+
+    # ── 4. Create virtualenv with uv ────────────────────────
+    - name: Create Python virtual environment with uv
+      ansible.builtin.command: >
+        {{ uv_bin }} venv {{ uv_venv_path }}
+      args:
+        creates: "{{ uv_venv_path }}/bin/activate"   # idempotent – skip if already exists
+      tags: [venv]
+
+    # ── 5. Install vLLM ─────────────────────────────────────
+    - name: Install vLLM via uv pip
+      ansible.builtin.command: >
+        {{ uv_bin }} pip install
+        vllm=={{ vllm_version }}
+        --torch-backend=auto
+        --python {{ uv_venv_path }}/bin/python
+      register: vllm_install
+      changed_when: "'Successfully installed' in vllm_install.stdout"
+      tags: [vllm, pip]
+
+    - name: Show vLLM install output
+      ansible.builtin.debug:
+        msg: "{{ vllm_install.stdout_lines[-3:] }}"
+      tags: [vllm, pip]
+
+    # ── 6. Upgrade transformers ──────────────────────────────
+    - name: Upgrade transformers to latest version
+      ansible.builtin.command: >
+        {{ uv_bin }} pip install
+        --upgrade transformers
+        --python {{ uv_venv_path }}/bin/python
+      register: transformers_upgrade
+      changed_when: "'Successfully installed' in transformers_upgrade.stdout"
+      tags: [transformers, pip]
+
+    # ── 7. Copy systemd service file ─────────────────────────
+    - name: Copy LLM systemd service file from cloned repo
+      ansible.builtin.copy:
+        src: "{{ service_src }}"
+        dest: "{{ service_dest }}"
+        remote_src: true              # file is already on the remote host (from git clone)
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload systemd daemon
+      tags: [service]
+
+    # ── 8. Enable and start the LLM service ─────────────────
+    - name: Enable LLM service to start on boot
+      ansible.builtin.systemd:
+        name: "{{ service_name }}"
+        enabled: true
+        daemon_reload: true
+      tags: [service]
+
+    - name: Start LLM service
+      ansible.builtin.systemd:
+        name: "{{ service_name }}"
+        state: started
+      tags: [service]
+
+    - name: Verify LLM service is running
+      ansible.builtin.systemd:
+        name: "{{ service_name }}"
+      register: service_status
+      tags: [service]
+
+    - name: Show service status
+      ansible.builtin.debug:
+        msg: "{{ service_name }}.service is {{ service_status.status.ActiveState }}"
+      tags: [service]
+
+  # ── Handlers ───────────────────────────────────────────────
+  handlers:
+    - name: Reload systemd daemon
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+  # ── Post-flight summary ────────────────────────────────────
+  post_tasks:
+    - name: LLM Setup Complete
+      ansible.builtin.debug:
+        msg: |
+          ✅ LLM setup finished on {{ inventory_hostname }}
+             Repo   : {{ git_repo_url }} (branch: {{ git_branch }})
+             venv   : {{ uv_venv_path }}
+             vLLM   : {{ vllm_version }}
+             Service: {{ service_name }} → {{ service_status.status.ActiveState }}
+      tags: [always]

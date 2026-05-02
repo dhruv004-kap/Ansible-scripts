@@ -1,0 +1,18 @@
+# ── Git ───────────────────────────────────────
+git_repo_url: "my-git-repo"   # git repo to clone
+git_branch: "repo-branch"  # the branch to clone from the repo
+repo_dest: "{{ ansible_env.HOME }}/BoltLM"   # where the repo is cloned on the server
+
+# ── uv ────────────────────────────────────────
+uv_install_script: "https://astral.sh/uv/install.sh"
+uv_bin: "/root/.local/bin/uv"             # default path after uv self-install
+uv_venv_path: "{{ ansible_env.HOME }}/BoltLM/.venv"
+
+# ── Python packages ───────────────────────────
+vllm_version: "0.19.0"
+
+# ── systemd service ───────────────────────────
+service_name: "vllm"
+service_src: "{{ repo_dest }}/vllm.service"   # pulled from the cloned git repo
+service_dest: "/etc/systemd/system/vllm.service"
+

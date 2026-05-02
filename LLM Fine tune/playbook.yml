@@ -1,0 +1,163 @@
+---
+# ══════════════════════════════════════════════════════════════════
+#  hinden-llm – Server Setup Playbook
+#  Usage: ansible-playbook -i inventory.ini playbook_hinden_llm.yml
+# ══════════════════════════════════════════════════════════════════
+
+- name: hinden-llm – Full Server Setup
+  hosts: hinden_llm
+  become: false
+  vars_files:
+    - vars_hinden_llm.yml
+
+  tasks:
+
+    # ──────────────────────────────────────────────────────────────
+    # 1. SYSTEM PACKAGES
+    # ──────────────────────────────────────────────────────────────
+    - name: "[APT] Update package cache"
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+      become: true
+
+    - name: "[APT] Full system upgrade"
+      ansible.builtin.apt:
+        upgrade: full
+      become: true
+
+    - name: "[APT] Install required packages"
+      ansible.builtin.apt:
+        name:
+          - build-essential
+          - cmake
+          - ffmpeg
+          - nginx
+          - redis
+          - python3-dev
+        state: present
+      become: true
+
+    # ──────────────────────────────────────────────────────────────
+    # 2. UV
+    # ──────────────────────────────────────────────────────────────
+    - name: "[uv] Check if uv is already installed"
+      ansible.builtin.stat:
+        path: "{{ remote_home }}/.local/bin/uv"
+      register: uv_binary
+
+    - name: "[uv] Install uv via installer script"
+      ansible.builtin.shell: |
+        curl -LsSf https://astral.sh/uv/install.sh | sh
+      args:
+        executable: /bin/bash
+      environment:
+        HOME: "{{ remote_home }}"
+      when: not uv_binary.stat.exists
+      changed_when: true
+
+    - name: "[uv] Set uv binary path fact"
+      ansible.builtin.set_fact:
+        uv_bin: "{{ remote_home }}/.local/bin/uv"
+
+    # ──────────────────────────────────────────────────────────────
+    # 3. REPOSITORY
+    # ──────────────────────────────────────────────────────────────
+    - name: "[Git] Clone hinden-llm repository"
+      ansible.builtin.git:
+        repo: "{{ git_repo_url }}"
+        dest: "{{ project_dir }}"
+        force: false
+      register: git_clone
+
+    - name: "[Git] Show checked-out commit"
+      ansible.builtin.debug:
+        msg: "Cloned → {{ git_clone.after | default('already present') }}"
+
+    # ──────────────────────────────────────────────────────────────
+    # 4. SYSTEMD SERVICE FILE
+    # ──────────────────────────────────────────────────────────────
+    - name: "[Systemd] Install llm.service"
+      ansible.builtin.copy:
+        src: "{{ project_dir }}/llm.service"
+        dest: /etc/systemd/system/llm.service
+        mode: "0644"
+        remote_src: true
+      become: true
+
+    # ──────────────────────────────────────────────────────────────
+    # 5. UV SYNC  –  install project dependencies
+    # ──────────────────────────────────────────────────────────────
+    - name: "[uv] Sync project dependencies"
+      ansible.builtin.shell: |
+        {{ uv_bin }} sync
+      args:
+        chdir: "{{ project_dir }}"
+        executable: /bin/bash
+      environment:
+        HOME: "{{ remote_home }}"
+      changed_when: true
+
+    # ──────────────────────────────────────────────────────────────
+    # 6. CHMOD start_vllm.sh
+    # ──────────────────────────────────────────────────────────────
+    - name: "[Permissions] Make start_vllm.sh executable"
+      ansible.builtin.file:
+        path: "{{ project_dir }}/start_vllm.sh"
+        mode: "0755"
+      become: true
+
+    # ──────────────────────────────────────────────────────────────
+    # 7. HUGGINGFACE LOGIN
+    # ──────────────────────────────────────────────────────────────
+    - name: "[HuggingFace] Authenticate with HF Hub"
+      ansible.builtin.shell: |
+        {{ uv_bin }} run hf auth login --token {{ hf_token }}
+      args:
+        chdir: "{{ project_dir }}"
+        executable: /bin/bash
+      environment:
+        HOME: "{{ remote_home }}"
+      no_log: true
+      changed_when: true
+
+    # ──────────────────────────────────────────────────────────────
+    # 8. ENABLE & START SERVICE
+    # ──────────────────────────────────────────────────────────────
+    - name: "[Systemd] Reload daemon"
+      ansible.builtin.systemd:
+        daemon_reload: true
+      become: true
+
+    - name: "[Systemd] Enable and start llm service"
+      ansible.builtin.systemd:
+        name: llm.service
+        enabled: true
+        state: started
+      become: true
+
+    # ──────────────────────────────────────────────────────────────
+    # 9. HEALTH CHECK
+    # ──────────────────────────────────────────────────────────────
+    - name: "[Health] Check llm service status"
+      ansible.builtin.systemd:
+        name: llm.service
+      register: llm_status
+      become: true
+
+    - name: "[Health] Print service status"
+      ansible.builtin.debug:
+        msg: "llm.service → {{ llm_status.status.ActiveState }}"
+
+    # ──────────────────────────────────────────────────────────────
+    # 10. TAIL LOGS
+    # ──────────────────────────────────────────────────────────────
+    - name: "[Logs] Fetch last 50 lines from llm journal"
+      ansible.builtin.shell: journalctl -u llm.service -n 50 --no-pager
+      register: llm_logs
+      become: true
+      changed_when: false
+
+    - name: "[Logs] Print llm logs"
+      ansible.builtin.debug:
+        msg: "{{ llm_logs.stdout_lines }}"

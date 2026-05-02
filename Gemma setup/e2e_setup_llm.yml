@@ -1,0 +1,165 @@
+---
+# =============================================================
+#  setup_llm_supervisor.yml  –  Bootstrap an LLM with Supervisor
+# =============================================================
+
+- name: Setup LLM on GPU Server (Supervisor)
+  hosts: gpu_servers
+  become: true               # sudo for package install and supervisor steps
+  gather_facts: true
+
+  vars:
+    # Overriding vars based on your specific steps
+    git_repo_url: "my-git-repo"
+    git_branch: "my-repo-branch"
+    repo_dest: "/BoltLM" # Update this if you prefer a different path
+    uv_bin: "/root/.local/bin/uv"
+    uv_install_script: "https://astral.sh/uv/install.sh"
+    uv_venv_path: "/BoltLM/.venv"
+    python_version: "3.13"
+    vllm_version: "0.19.0"
+    service_name: "vllm"
+
+  # ── Pre-flight checks ──────────────────────────────────────
+  pre_tasks:
+    - name: Verify target host has a GPU
+      ansible.builtin.command: nvidia-smi
+      register: nvidia_check
+      changed_when: false
+      failed_when: nvidia_check.rc != 0
+      tags: [preflight]
+
+    - name: Ensure required base packages are installed (git, curl)
+      ansible.builtin.apt:
+        name: 
+          - git
+          - curl
+        state: present
+        update_cache: true
+      tags: [preflight, install_packages]
+
+  # ── Main tasks ─────────────────────────────────────────────
+  tasks:
+
+    # ── 1. Install uv ───────────────────────────────────────
+    - name: Check if uv is already installed
+      ansible.builtin.stat:
+        path: "{{ uv_bin }}"
+      register: uv_stat
+      tags: [uv]
+
+    - name: Download and install uv
+      ansible.builtin.shell: |
+        curl -LsSf {{ uv_install_script }} | sh
+      args:
+        executable: /bin/bash
+      environment:
+        HOME: /root
+      when: not uv_stat.stat.exists
+      tags: [uv]
+
+    # ── 2 & 3. Clone repo and checkout specific branch ──────
+    - name: Clone repository and checkout branch
+      ansible.builtin.git:
+        repo: "{{ git_repo_url }}"
+        dest: "{{ repo_dest }}"
+        version: "{{ git_branch }}"
+        force: true
+        update: true
+      tags: [git]
+
+    # ── 4. Create virtualenv with uv (Python 3.13) ──────────
+    - name: Create Python virtual environment with uv
+      ansible.builtin.command: >
+        {{ uv_bin }} venv --python {{ python_version }} {{ uv_venv_path }}
+      args:
+        creates: "{{ uv_venv_path }}/bin/activate"
+      tags: [venv]
+
+    # ── 5. Install vLLM ─────────────────────────────────────
+    - name: Install vLLM via uv pip
+      ansible.builtin.command: >
+        {{ uv_bin }} pip install
+        vllm=={{ vllm_version }}
+        --torch-backend=auto
+      register: vllm_install
+      changed_when: "'Successfully installed' in vllm_install.stdout"
+      tags: [vllm, pip]
+
+    # ── 6. Upgrade transformers ──────────────────────────────
+    - name: Upgrade transformers
+      ansible.builtin.command: >
+        {{ uv_bin }} pip install
+        --upgrade transformers
+      register: transformers_upgrade
+      changed_when: "'Successfully installed' in transformers_upgrade.stdout"
+      tags: [transformers, pip]
+
+    # ── 7. Install and start Supervisor ──────────────────────
+    - name: Install supervisor via apt
+      ansible.builtin.apt:
+        name: supervisor
+        state: present
+        update_cache: true
+      tags: [supervisor]
+
+    - name: Ensure supervisor service is running
+      ansible.builtin.service:
+        name: supervisor
+        state: started
+        enabled: true
+      tags: [supervisor]
+
+    # ── 8. Copy service file ─────────────────────────────────
+    - name: Copy vLLM supervisor config from repo to /etc/supervisor/conf.d/
+      ansible.builtin.copy:
+        src: "{{ repo_dest }}/.vllm_supervisor.service"
+        dest: "/etc/supervisor/conf.d/vllm.conf"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload supervisor
+      tags: [supervisor, service]
+
+    # ── 9. Reload and start vLLM service ─────────────────────
+    - name: Reread supervisor configs
+      ansible.builtin.command: supervisorctl reread
+      changed_when: false
+      tags: [supervisor, service]
+
+    - name: Update supervisor tasks
+      ansible.builtin.command: supervisorctl update
+      changed_when: false
+      tags: [supervisor, service]
+
+    - name: Start vLLM service in supervisor
+      community.general.supervisorctl:
+        name: "{{ service_name }}"
+        state: started
+      # Fallback if community.general isn't installed:
+      # ansible.builtin.command: supervisorctl start {{ service_name }}
+      tags: [supervisor, service]
+
+    - name: Verify vLLM service status
+      ansible.builtin.command: supervisorctl status {{ service_name }}
+      register: service_status
+      changed_when: false
+      tags: [supervisor, service]
+
+  # ── Handlers ───────────────────────────────────────────────
+  handlers:
+    - name: Reload supervisor
+      ansible.builtin.command: supervisorctl update
+
+  # ── Post-flight summary ────────────────────────────────────
+  post_tasks:
+    - name: LLM Setup Complete
+      ansible.builtin.debug:
+        msg: |
+          ✅ LLM setup finished via Supervisor on {{ inventory_hostname }}
+             Repo   : {{ git_repo_url }} (branch: {{ git_branch }})
+             venv   : {{ uv_venv_path }} (Python {{ python_version }})
+             vLLM   : {{ vllm_version }}
+             Status : {{ service_status.stdout }}
+      tags: [always]
